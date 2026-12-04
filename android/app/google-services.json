@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "60359581342",
+    "project_id": "fooddiary-6a22e",
+    "storage_bucket": "fooddiary-6a22e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:60359581342:android:4464ac0a1e2e161019a58f",
+        "android_client_info": {
+          "package_name": "com.example.food_diary"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAm4ozKZsdYazm_-jbh6mbP6vuojNIzrL8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
