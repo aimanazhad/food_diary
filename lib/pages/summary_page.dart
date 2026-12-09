@@ -24,6 +24,8 @@ class _SummaryPageState extends State<SummaryPage>
     with WidgetsBindingObserver {
   final AuthService _authService = AuthService();
 
+  static const Color primaryGreen = Color(0xFF15803D);
+
   late DateTime _today;
 
   Timer? _timer;
@@ -31,6 +33,9 @@ class _SummaryPageState extends State<SummaryPage>
   Stream<QuerySnapshot<Map<String, dynamic>>>? _mealStream;
 
   static const int monitoringDays = 7;
+
+  // NEW: PULL-TO-REFRESH STATE
+  bool _isRefreshing = false;
 
   // ==========================================
   // DYNAMIC THEME COLOURS
@@ -284,6 +289,7 @@ class _SummaryPageState extends State<SummaryPage>
     if (currentDay != _today) {
       setState(() {
         _today = currentDay;
+
         loadWeeklyMeals();
       });
     }
@@ -308,29 +314,28 @@ class _SummaryPageState extends State<SummaryPage>
   }
 
   // ==========================================
-  // LOAD LAST 7 DAYS FROM FIRESTORE
+  // WEEKLY FIRESTORE QUERY
   // ==========================================
 
-  void loadWeeklyMeals() {
-    final user = _authService.currentUser;
-
-    if (user == null) return;
-
+  Query<Map<String, dynamic>> buildWeeklyMealsQuery(
+    String userId,
+    DateTime dayStart,
+  ) {
     final startDate = DateTime(
-      _today.year,
-      _today.month,
-      _today.day - (monitoringDays - 1),
+      dayStart.year,
+      dayStart.month,
+      dayStart.day - (monitoringDays - 1),
     );
 
     final endDate = DateTime(
-      _today.year,
-      _today.month,
-      _today.day + 1,
+      dayStart.year,
+      dayStart.month,
+      dayStart.day + 1,
     );
 
-    _mealStream = FirebaseFirestore.instance
+    return FirebaseFirestore.instance
         .collection('users')
-        .doc(user.uid)
+        .doc(userId)
         .collection('meals')
         .where(
           'dateTime',
@@ -345,8 +350,195 @@ class _SummaryPageState extends State<SummaryPage>
         .orderBy(
           'dateTime',
           descending: true,
-        )
-        .snapshots();
+        );
+  }
+
+  // ==========================================
+  // LOAD LAST 7 DAYS FROM FIRESTORE
+  // ==========================================
+
+  void loadWeeklyMeals() {
+    final user = _authService.currentUser;
+
+    if (user == null) {
+      _mealStream = null;
+      return;
+    }
+
+    _mealStream = buildWeeklyMealsQuery(
+      user.uid,
+      _today,
+    ).snapshots();
+  }
+
+  // ==========================================
+  // DISPLAY MESSAGE
+  // ==========================================
+
+  void showMessage(
+    String message, {
+    bool isError = false,
+  }) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          backgroundColor: isError
+              ? Colors.red.shade700
+              : primaryGreen,
+
+          content: Text(
+            message,
+            style: const TextStyle(
+              color: Colors.white,
+            ),
+          ),
+
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
+  // ==========================================
+  // NEW: PULL-TO-REFRESH
+  // ==========================================
+
+  Future<void> refreshSummary({
+    bool reconnect = false,
+  }) async {
+    final user = _authService.currentUser;
+
+    if (!mounted ||
+        _isRefreshing ||
+        user == null) {
+      return;
+    }
+
+    _isRefreshing = true;
+
+    try {
+      // Ensure the current date is up to date.
+      refreshDate();
+
+      final refreshDay = _today;
+
+      // Request the latest seven-day food records
+      // directly from the Firestore server.
+      await buildWeeklyMealsQuery(
+        user.uid,
+        refreshDay,
+      ).get(
+        const GetOptions(
+          source: Source.server,
+        ),
+      ).timeout(
+        const Duration(seconds: 15),
+      );
+
+      if (!mounted ||
+          _authService.currentUser?.uid != user.uid) {
+        return;
+      }
+
+      // Check whether the date changed
+      // during the refresh operation.
+      refreshDate();
+
+      if (_today != refreshDay) return;
+
+      // Reconnect the Firestore listener
+      // when recovering from a stream error.
+      if (reconnect) {
+        setState(() {
+          loadWeeklyMeals();
+        });
+      }
+
+      // Existing Firestore listeners continue
+      // updating the weekly statistics.
+      showMessage(
+        'Weekly summary refreshed successfully!',
+      );
+    } on TimeoutException {
+      if (!mounted) return;
+
+      showMessage(
+        'Refresh timed out. Please try again.',
+        isError: true,
+      );
+    } on FirebaseException {
+      if (!mounted) return;
+
+      showMessage(
+        'Unable to refresh weekly summary. '
+        'Please check your internet connection.',
+        isError: true,
+      );
+    } catch (_) {
+      if (!mounted) return;
+
+      showMessage(
+        'Unable to refresh weekly summary.',
+        isError: true,
+      );
+    } finally {
+      _isRefreshing = false;
+    }
+  }
+
+  // ==========================================
+  // NEW: REUSABLE REFRESH INDICATOR
+  // ==========================================
+
+  Widget buildRefreshableContent(
+    Widget child, {
+    bool reconnect = false,
+  }) {
+    return RefreshIndicator(
+      onRefresh: () => refreshSummary(
+        reconnect: reconnect,
+      ),
+
+      color: accentColor,
+
+      backgroundColor: surfaceColor,
+
+      displacement: 40,
+
+      strokeWidth: 2.8,
+
+      semanticsLabel: 'Refresh weekly summary',
+
+      child: child,
+    );
+  }
+
+  // ==========================================
+  // NEW: REFRESHABLE ERROR STATE
+  // ==========================================
+
+  Widget buildRefreshableState(
+    Widget child, {
+    bool reconnect = false,
+  }) {
+    return buildRefreshableContent(
+      CustomScrollView(
+        physics:
+            const AlwaysScrollableScrollPhysics(),
+
+        slivers: [
+          SliverFillRemaining(
+            hasScrollBody: false,
+
+            child: child,
+          ),
+        ],
+      ),
+
+      reconnect: reconnect,
+    );
   }
 
   // ==========================================
@@ -1255,101 +1447,133 @@ class _SummaryPageState extends State<SummaryPage>
         ' - '
         '${localizations.formatShortDate(_today)}';
 
-    return ListView(
-      padding: const EdgeInsets.all(18),
+    // NEW: WRAP SUMMARY WITH PULL-TO-REFRESH
+    return buildRefreshableContent(
+      ListView(
+        physics:
+            const AlwaysScrollableScrollPhysics(),
 
-      children: [
-        // WEEKLY OVERVIEW HEADER
-        Text(
-          'Weekly Overview',
+        padding: const EdgeInsets.all(18),
 
-          style: TextStyle(
-            fontSize: 25,
-            fontWeight: FontWeight.bold,
-            color: darkText,
-          ),
-        ),
+        children: [
+          // WEEKLY OVERVIEW HEADER
+          Text(
+            'Weekly Overview',
 
-        const SizedBox(height: 6),
-
-        Text(
-          dateRange,
-
-          style: TextStyle(
-            color: secondaryText,
-            fontSize: 13,
-          ),
-        ),
-
-        const SizedBox(height: 22),
-
-        // WEEKLY SPENDING CARD
-        buildWeeklyCard(
-          total,
-          meals.length,
-        ),
-
-        const SizedBox(height: 16),
-
-        // DAILY STATISTICS
-        Row(
-          children: [
-            Expanded(
-              child: buildStatCard(
-                icon: Icons.calculate_outlined,
-
-                label: 'Daily Average',
-
-                value: money(dailyAverage),
-
-                subtitle: 'Over 7 days',
-              ),
+            style: TextStyle(
+              fontSize: 25,
+              fontWeight: FontWeight.bold,
+              color: darkText,
             ),
+          ),
 
-            const SizedBox(width: 12),
+          const SizedBox(height: 6),
 
-            Expanded(
-              child: buildStatCard(
-                icon: Icons.trending_up_rounded,
+          Text(
+            dateRange,
 
-                label: 'Highest Spending',
-
-                value: money(highestSpending),
-
-                subtitle: highestDay == null
-                    ? 'No spending yet'
-                    : localizations.formatShortDate(
-                        highestDay,
-                      ),
-              ),
+            style: TextStyle(
+              color: secondaryText,
+              fontSize: 13,
             ),
-          ],
-        ),
+          ),
 
-        const SizedBox(height: 18),
+          const SizedBox(height: 12),
 
-        // DAILY SPENDING CHART
-        buildDailySpending(
-          dailyTotals,
-        ),
+          // NEW: PULL-TO-REFRESH INSTRUCTION
+          Row(
+            children: [
+              Icon(
+                Icons.refresh_rounded,
+                color: accentColor,
+                size: 18,
+              ),
 
-        const SizedBox(height: 18),
+              const SizedBox(width: 8),
 
-        // SPENDING BY CATEGORY
-        buildCategoryBreakdown(
-          categoryTotals,
-          total,
-        ),
+              Expanded(
+                child: Text(
+                  'Pull down to refresh weekly summary.',
 
-        const SizedBox(height: 18),
+                  style: TextStyle(
+                    color: accentColor,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            ],
+          ),
 
-        // MOST FREQUENTLY RECORDED FOODS
-        buildMostRecordedFoods(
-          mostRecordedFoods,
-        ),
+          const SizedBox(height: 22),
 
-        const SizedBox(height: 20),
-      ],
+          // WEEKLY SPENDING CARD
+          buildWeeklyCard(
+            total,
+            meals.length,
+          ),
+
+          const SizedBox(height: 16),
+
+          // DAILY STATISTICS
+          Row(
+            children: [
+              Expanded(
+                child: buildStatCard(
+                  icon: Icons.calculate_outlined,
+
+                  label: 'Daily Average',
+
+                  value: money(dailyAverage),
+
+                  subtitle: 'Over 7 days',
+                ),
+              ),
+
+              const SizedBox(width: 12),
+
+              Expanded(
+                child: buildStatCard(
+                  icon: Icons.trending_up_rounded,
+
+                  label: 'Highest Spending',
+
+                  value: money(highestSpending),
+
+                  subtitle: highestDay == null
+                      ? 'No spending yet'
+                      : localizations.formatShortDate(
+                          highestDay,
+                        ),
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 18),
+
+          // DAILY SPENDING CHART
+          buildDailySpending(
+            dailyTotals,
+          ),
+
+          const SizedBox(height: 18),
+
+          // SPENDING BY CATEGORY
+          buildCategoryBreakdown(
+            categoryTotals,
+            total,
+          ),
+
+          const SizedBox(height: 18),
+
+          // MOST FREQUENTLY RECORDED FOODS
+          buildMostRecordedFoods(
+            mostRecordedFoods,
+          ),
+
+          const SizedBox(height: 20),
+        ],
+      ),
     );
   }
 
@@ -1378,20 +1602,57 @@ class _SummaryPageState extends State<SummaryPage>
 
       builder: (context, snapshot) {
         if (snapshot.hasError) {
-          return Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
+          // NEW: ALLOW USERS TO RETRY
+          // BY PULLING DOWN THE ERROR SCREEN.
+          return buildRefreshableState(
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
 
-              child: Text(
-                'Unable to load weekly summary.',
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
 
-                textAlign: TextAlign.center,
+                  children: [
+                    Icon(
+                      Icons.cloud_off_outlined,
+                      color: secondaryText,
+                      size: 65,
+                    ),
 
-                style: TextStyle(
-                  color: darkText,
+                    const SizedBox(height: 20),
+
+                    Text(
+                      'Unable to load weekly summary.',
+
+                      textAlign: TextAlign.center,
+
+                      style: TextStyle(
+                        color: darkText,
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+
+                    const SizedBox(height: 12),
+
+                    Text(
+                      'Please check your connection '
+                      'and pull down to try again.',
+
+                      textAlign: TextAlign.center,
+
+                      style: TextStyle(
+                        color: secondaryText,
+                        fontSize: 13,
+                        height: 1.5,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
+
+            reconnect: true,
           );
         }
 

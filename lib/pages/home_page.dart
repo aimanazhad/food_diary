@@ -47,17 +47,20 @@ class _HomePageState extends State<HomePage>
   bool _isDeleting = false;
   bool _isDismissing = false;
 
+  // NEW: PULL-TO-REFRESH STATE
+  bool _isRefreshing = false;
+
   bool get _isBusy =>
       _isLoggingOut ||
       _isDeleting ||
-      _isDismissing;
+      _isDismissing ||
+      _isRefreshing;
 
   // ==========================================
   // DYNAMIC THEME COLOURS
   // ==========================================
 
-  bool get isDark =>
-      AppTheme.isDarkMode(context);
+  bool get isDark => AppTheme.isDarkMode(context);
 
   Color get backgroundColor =>
       AppTheme.backgroundColor(context);
@@ -65,8 +68,7 @@ class _HomePageState extends State<HomePage>
   Color get surfaceColor =>
       AppTheme.surfaceColor(context);
 
-  Color get darkText =>
-      AppTheme.textColor(context);
+  Color get darkText => AppTheme.textColor(context);
 
   Color get secondaryText =>
       AppTheme.secondaryTextColor(context);
@@ -120,26 +122,25 @@ class _HomePageState extends State<HomePage>
   }
 
   // ==========================================
-  // LOAD TODAY'S FOOD RECORDS
+  // TODAY'S FOOD RECORDS QUERY
   // ==========================================
 
-  void loadTodayMeals() {
-    final userRef = _userRef;
-
-    if (userRef == null) return;
-
+  Query<Map<String, dynamic>> buildTodayMealsQuery(
+    DocumentReference<Map<String, dynamic>> userRef,
+    DateTime dayStart,
+  ) {
     final tomorrow = DateTime(
-      _dayStart.year,
-      _dayStart.month,
-      _dayStart.day + 1,
+      dayStart.year,
+      dayStart.month,
+      dayStart.day + 1,
     );
 
-    _mealsStream = userRef
+    return userRef
         .collection('meals')
         .where(
           'dateTime',
           isGreaterThanOrEqualTo:
-              Timestamp.fromDate(_dayStart),
+              Timestamp.fromDate(dayStart),
         )
         .where(
           'dateTime',
@@ -148,8 +149,131 @@ class _HomePageState extends State<HomePage>
         .orderBy(
           'dateTime',
           descending: true,
-        )
-        .snapshots();
+        );
+  }
+
+  // ==========================================
+  // LOAD TODAY'S FOOD RECORDS
+  // ==========================================
+
+  void loadTodayMeals() {
+    final userRef = _userRef;
+
+    if (userRef == null) return;
+
+    _mealsStream = buildTodayMealsQuery(
+      userRef,
+      _dayStart,
+    ).snapshots();
+  }
+
+  // ==========================================
+  // NEW: PULL-TO-REFRESH
+  // ==========================================
+
+  Future<void> refreshHome() async {
+    final userRef = _userRef;
+
+    if (!mounted || _isBusy || userRef == null) {
+      return;
+    }
+
+    // Ensure the current date is up to date.
+    refreshClock();
+
+    final refreshDay = _dayStart;
+
+    setState(() {
+      _isRefreshing = true;
+    });
+
+    try {
+      final sevenDaysStart = DateTime(
+        refreshDay.year,
+        refreshDay.month,
+        refreshDay.day - 6,
+      );
+
+      final tomorrow = DateTime(
+        refreshDay.year,
+        refreshDay.month,
+        refreshDay.day + 1,
+      );
+
+      final todayMealsQuery = buildTodayMealsQuery(
+        userRef,
+        refreshDay,
+      );
+
+      final repeatedFoodQuery = userRef
+          .collection('meals')
+          .where(
+            'dateTime',
+            isGreaterThanOrEqualTo:
+                Timestamp.fromDate(sevenDaysStart),
+          )
+          .where(
+            'dateTime',
+            isLessThan: Timestamp.fromDate(tomorrow),
+          )
+          .orderBy(
+            'dateTime',
+            descending: true,
+          );
+
+      // Request the latest data directly from Firestore.
+      const serverOptions = GetOptions(
+        source: Source.server,
+      );
+
+      await Future.wait<Object>([
+        userRef.get(serverOptions),
+        todayMealsQuery.get(serverOptions),
+        repeatedFoodQuery.get(serverOptions),
+      ]).timeout(
+        const Duration(seconds: 15),
+      );
+
+      if (!mounted) return;
+
+      // Existing Firestore listeners continue updating
+      // the dashboard and warning widgets.
+      refreshClock();
+
+      if (_dayStart != refreshDay) return;
+
+      showMessage(
+        'FoodDiary refreshed successfully!',
+      );
+    } on TimeoutException {
+      if (!mounted) return;
+
+      showMessage(
+        'Refresh timed out. Please try again.',
+        isError: true,
+      );
+    } on FirebaseException catch (_) {
+      if (!mounted) return;
+
+      showMessage(
+        'Unable to refresh data. '
+        'Please check your internet connection.',
+        isError: true,
+      );
+    } catch (_) {
+      if (!mounted) return;
+
+      showMessage(
+        'Unable to refresh FoodDiary.',
+        isError: true,
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isRefreshing = false;
+        });
+      }
+    }
   }
 
   // ==========================================
@@ -253,14 +377,12 @@ class _HomePageState extends State<HomePage>
         backgroundColor: isError
             ? Colors.red.shade700
             : primaryGreen,
-
         content: Text(
           message,
           style: const TextStyle(
             color: Colors.white,
           ),
         ),
-
         behavior: SnackBarBehavior.floating,
       ),
     );
@@ -333,8 +455,7 @@ class _HomePageState extends State<HomePage>
             profile['warningDismissals'];
 
         if (existingDismissals is Map) {
-          final existingDay =
-              existingDismissals['day'];
+          final existingDay = existingDismissals['day'];
 
           if (existingDay is String &&
               existingDay.compareTo(dismissalDay) > 0) {
@@ -357,10 +478,9 @@ class _HomePageState extends State<HomePage>
               ? oldLevel.toInt()
               : 0;
 
-          levels[warningKey] =
-              level > previousLevel
-                  ? level
-                  : previousLevel;
+          levels[warningKey] = level > previousLevel
+              ? level
+              : previousLevel;
         }
 
         // Repeated food document IDs.
@@ -470,14 +590,11 @@ class _HomePageState extends State<HomePage>
                 .colorScheme.error,
             size: 40,
           ),
-
           title: const Text('Delete Food?'),
-
           content: Text(
             'Are you sure you want to delete '
             '$foodName?',
           ),
-
           actions: [
             TextButton(
               onPressed: () {
@@ -488,7 +605,6 @@ class _HomePageState extends State<HomePage>
               },
               child: const Text('Cancel'),
             ),
-
             ElevatedButton(
               onPressed: () {
                 Navigator.pop(
@@ -496,12 +612,10 @@ class _HomePageState extends State<HomePage>
                   true,
                 );
               },
-
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.red.shade700,
                 foregroundColor: Colors.white,
               ),
-
               child: const Text('Delete'),
             ),
           ],
@@ -602,14 +716,11 @@ class _HomePageState extends State<HomePage>
                 .colorScheme.error,
             size: 40,
           ),
-
           title: const Text('Logout?'),
-
           content: const Text(
             'Are you sure you want to log out '
             'from FoodDiary?',
           ),
-
           actions: [
             TextButton(
               onPressed: () {
@@ -620,7 +731,6 @@ class _HomePageState extends State<HomePage>
               },
               child: const Text('Cancel'),
             ),
-
             ElevatedButton(
               onPressed: () {
                 Navigator.pop(
@@ -628,12 +738,10 @@ class _HomePageState extends State<HomePage>
                   true,
                 );
               },
-
               style: ElevatedButton.styleFrom(
                 backgroundColor: Colors.red.shade700,
                 foregroundColor: Colors.white,
               ),
-
               child: const Text('Logout'),
             ),
           ],
@@ -685,17 +793,13 @@ class _HomePageState extends State<HomePage>
     return Container(
       width: double.infinity,
       padding: padding,
-
       decoration: BoxDecoration(
         color: surfaceColor,
-
         borderRadius: BorderRadius.circular(18),
-
         border: Border.all(
           color: borderColor,
         ),
       ),
-
       child: child,
     );
   }
@@ -732,10 +836,8 @@ class _HomePageState extends State<HomePage>
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(22),
-
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(22),
-
         gradient: LinearGradient(
           colors: isDark
               ? const [
@@ -746,15 +848,12 @@ class _HomePageState extends State<HomePage>
                   Color(0xFF15803D),
                   Color(0xFF166534),
                 ],
-
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
       ),
-
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-
         children: [
           const Row(
             children: [
@@ -767,7 +866,6 @@ class _HomePageState extends State<HomePage>
                   ),
                 ),
               ),
-
               Icon(
                 Icons.account_balance_wallet_outlined,
                 color: Colors.white,
@@ -780,7 +878,6 @@ class _HomePageState extends State<HomePage>
 
           Text(
             money(total),
-
             style: const TextStyle(
               color: Colors.white,
               fontSize: 34,
@@ -802,7 +899,6 @@ class _HomePageState extends State<HomePage>
                     ),
                   ),
                 ),
-
                 Text(
                   '${(percentage * 100).toStringAsFixed(0)}%',
                   style: const TextStyle(
@@ -818,12 +914,10 @@ class _HomePageState extends State<HomePage>
 
             ClipRRect(
               borderRadius: BorderRadius.circular(10),
-
               child: LinearProgressIndicator(
                 value: progress,
                 minHeight: 10,
                 backgroundColor: Colors.white24,
-
                 valueColor:
                     AlwaysStoppedAnimation<Color>(
                   progressColor,
@@ -837,7 +931,6 @@ class _HomePageState extends State<HomePage>
               remaining >= 0
                   ? 'Remaining: ${money(remaining)}'
                   : 'Exceeded: ${money(-remaining)}',
-
               style: const TextStyle(
                 color: Colors.white,
                 fontSize: 13,
@@ -859,14 +952,11 @@ class _HomePageState extends State<HomePage>
               onPressed: _isBusy
                   ? null
                   : () => navigateToTab(3),
-
               icon: const Icon(
                 Icons.add_circle_outline,
                 color: Colors.white,
               ),
-
               label: const Text('Set Daily Budget'),
-
               style: OutlinedButton.styleFrom(
                 foregroundColor: Colors.white,
                 side: const BorderSide(
@@ -891,20 +981,16 @@ class _HomePageState extends State<HomePage>
   }) {
     return buildCard(
       padding: const EdgeInsets.all(16),
-
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-
         children: [
           Container(
             width: 42,
             height: 42,
-
             decoration: BoxDecoration(
               color: softGreen,
               borderRadius: BorderRadius.circular(12),
             ),
-
             child: Icon(
               icon,
               color: accentColor,
@@ -916,7 +1002,6 @@ class _HomePageState extends State<HomePage>
 
           FittedBox(
             fit: BoxFit.scaleDown,
-
             child: Text(
               value,
               style: TextStyle(
@@ -931,7 +1016,6 @@ class _HomePageState extends State<HomePage>
 
           Text(
             label,
-
             style: TextStyle(
               color: secondaryText,
               fontSize: 12,
@@ -996,8 +1080,7 @@ class _HomePageState extends State<HomePage>
         warningText =
             AppTheme.errorText(context);
 
-        warningIcon =
-            Icons.error_outline_rounded;
+        warningIcon = Icons.error_outline_rounded;
 
         break;
 
@@ -1013,8 +1096,7 @@ class _HomePageState extends State<HomePage>
         warningText =
             AppTheme.warningText(context);
 
-        warningIcon =
-            Icons.warning_amber_rounded;
+        warningIcon = Icons.warning_amber_rounded;
 
         break;
 
@@ -1034,8 +1116,7 @@ class _HomePageState extends State<HomePage>
         warningText =
             AppTheme.warningText(context);
 
-        warningIcon =
-            Icons.warning_amber_rounded;
+        warningIcon = Icons.warning_amber_rounded;
 
         break;
 
@@ -1052,30 +1133,25 @@ class _HomePageState extends State<HomePage>
         warningText =
             AppTheme.successText(context);
 
-        warningIcon =
-            Icons.check_circle_outline_rounded;
+        warningIcon = Icons.check_circle_outline_rounded;
     }
 
     return Container(
       margin: const EdgeInsets.only(top: 16),
       padding: const EdgeInsets.all(16),
-
       decoration: BoxDecoration(
         color: warningBackground,
         borderRadius: BorderRadius.circular(16),
-
         border: Border.all(
           color: warningText.withValues(
             alpha: 0.25,
           ),
         ),
       ),
-
       child: Column(
         children: [
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
-
             children: [
               Icon(
                 warningIcon,
@@ -1089,7 +1165,6 @@ class _HomePageState extends State<HomePage>
                 child: Column(
                   crossAxisAlignment:
                       CrossAxisAlignment.start,
-
                   children: [
                     Text(
                       title,
@@ -1121,7 +1196,6 @@ class _HomePageState extends State<HomePage>
 
             Align(
               alignment: Alignment.centerRight,
-
               child: OutlinedButton.icon(
                 onPressed: _isBusy
                     ? null
@@ -1129,21 +1203,16 @@ class _HomePageState extends State<HomePage>
                           warningKey,
                           level,
                         ),
-
                 icon: const Icon(
                   Icons.close,
                   size: 16,
                 ),
-
                 label: const Text('Dismiss'),
-
                 style: OutlinedButton.styleFrom(
                   foregroundColor: warningText,
-
                   side: BorderSide(
                     color: warningText,
                   ),
-
                   visualDensity: VisualDensity.compact,
                 ),
               ),
@@ -1183,7 +1252,7 @@ class _HomePageState extends State<HomePage>
   }
 
   // ==========================================
-  // NEW: FOOD EMOJI DISPLAY
+  // FOOD EMOJI DISPLAY
   // ==========================================
 
   Widget buildFoodVisual({
@@ -1191,7 +1260,6 @@ class _HomePageState extends State<HomePage>
     required String mealType,
     double size = 27,
   }) {
-    // Display the selected emoji when valid.
     if (FoodEmojiPicker.isValidEmoji(emoji)) {
       final selectedEmoji = emoji as String;
 
@@ -1199,17 +1267,12 @@ class _HomePageState extends State<HomePage>
         label: FoodEmojiPicker.getEmojiLabel(
           selectedEmoji,
         ),
-
         excludeSemantics: true,
-
         child: FittedBox(
           fit: BoxFit.scaleDown,
-
           child: Text(
             selectedEmoji,
-
             textAlign: TextAlign.center,
-
             style: TextStyle(
               fontSize: size,
             ),
@@ -1256,20 +1319,16 @@ class _HomePageState extends State<HomePage>
       padding: const EdgeInsets.symmetric(
         vertical: 12,
       ),
-
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
-
         children: [
           Container(
             width: 42,
             height: 42,
-
             decoration: BoxDecoration(
               color: softGreen,
               borderRadius: BorderRadius.circular(12),
             ),
-
             child: Icon(
               icon,
               color: accentColor,
@@ -1283,7 +1342,6 @@ class _HomePageState extends State<HomePage>
             child: Column(
               crossAxisAlignment:
                   CrossAxisAlignment.start,
-
               children: [
                 Text(
                   label,
@@ -1328,16 +1386,13 @@ class _HomePageState extends State<HomePage>
         'Unknown food';
 
     final mealType =
-        meal['mealType']?.toString() ??
-        'Meal';
+        meal['mealType']?.toString() ?? 'Meal';
 
-    final price =
-        amountInCents(meal['price']);
+    final price = amountInCents(meal['price']);
 
     final notes =
         meal['notes']?.toString().trim() ?? '';
 
-    // NEW: READ SAVED EMOJI
     final emoji = meal['emoji'];
 
     final timestamp = meal['dateTime'];
@@ -1356,19 +1411,15 @@ class _HomePageState extends State<HomePage>
       isScrollControlled: true,
       useSafeArea: true,
       showDragHandle: true,
-
       backgroundColor: surfaceColor,
-
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(
           top: Radius.circular(28),
         ),
       ),
-
       builder: (sheetContext) {
         return SafeArea(
           top: false,
-
           child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(
               22,
@@ -1376,18 +1427,15 @@ class _HomePageState extends State<HomePage>
               22,
               24,
             ),
-
             child: Column(
               crossAxisAlignment:
                   CrossAxisAlignment.start,
-
               children: [
                 Row(
                   children: [
                     Expanded(
                       child: Text(
                         'Meal Details',
-
                         style: TextStyle(
                           color: darkText,
                           fontSize: 21,
@@ -1395,12 +1443,10 @@ class _HomePageState extends State<HomePage>
                         ),
                       ),
                     ),
-
                     IconButton(
                       onPressed: () {
                         Navigator.pop(sheetContext);
                       },
-
                       icon: Icon(
                         Icons.close,
                         color: secondaryText,
@@ -1411,16 +1457,13 @@ class _HomePageState extends State<HomePage>
 
                 const SizedBox(height: 16),
 
-                // NEW: LARGE FOOD EMOJI
                 Center(
                   child: CircleAvatar(
                     radius: 38,
                     backgroundColor: softGreen,
-
                     child: SizedBox(
                       width: 60,
                       height: 60,
-
                       child: Center(
                         child: buildFoodVisual(
                           emoji: emoji,
@@ -1438,7 +1481,6 @@ class _HomePageState extends State<HomePage>
                   child: Text(
                     foodName,
                     textAlign: TextAlign.center,
-
                     style: TextStyle(
                       color: darkText,
                       fontSize: 23,
@@ -1452,7 +1494,6 @@ class _HomePageState extends State<HomePage>
                 Center(
                   child: Text(
                     money(price),
-
                     style: TextStyle(
                       color: accentColor,
                       fontSize: 25,
@@ -1486,7 +1527,6 @@ class _HomePageState extends State<HomePage>
                 buildDetailRow(
                   icon: Icons.notes_rounded,
                   label: 'Notes',
-
                   value: notes.isEmpty
                       ? 'No notes added.'
                       : notes,
@@ -1497,12 +1537,10 @@ class _HomePageState extends State<HomePage>
                 SizedBox(
                   width: double.infinity,
                   height: 50,
-
                   child: ElevatedButton(
                     onPressed: () {
                       Navigator.pop(sheetContext);
                     },
-
                     child: const Text('Close'),
                   ),
                 ),
@@ -1528,16 +1566,13 @@ class _HomePageState extends State<HomePage>
         'Unknown food';
 
     final mealType =
-        meal['mealType']?.toString() ??
-        'Meal';
+        meal['mealType']?.toString() ?? 'Meal';
 
-    final price =
-        amountInCents(meal['price']);
+    final price = amountInCents(meal['price']);
 
     final notes =
         meal['notes']?.toString().trim() ?? '';
 
-    // NEW: READ EMOJI FROM FIRESTORE
     final emoji = meal['emoji'];
 
     final time = formatMealTime(
@@ -1546,50 +1581,36 @@ class _HomePageState extends State<HomePage>
 
     return Padding(
       key: ValueKey(document.id),
-
       padding: const EdgeInsets.only(
         bottom: 12,
       ),
-
       child: Material(
         color: surfaceColor,
-
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-
           side: BorderSide(
             color: borderColor,
           ),
         ),
-
         clipBehavior: Clip.antiAlias,
-
         child: InkWell(
           onTap: _isBusy
               ? null
               : () => showMealDetails(document),
-
           child: Padding(
             padding: const EdgeInsets.all(13),
-
             child: Row(
               children: [
-                // NEW: FOOD EMOJI CONTAINER
                 Container(
                   width: 46,
                   height: 46,
-
                   padding: const EdgeInsets.all(5),
-
                   alignment: Alignment.center,
-
                   decoration: BoxDecoration(
                     color: softGreen,
-
                     borderRadius:
                         BorderRadius.circular(13),
                   ),
-
                   child: buildFoodVisual(
                     emoji: emoji,
                     mealType: mealType,
@@ -1603,7 +1624,6 @@ class _HomePageState extends State<HomePage>
                   child: Column(
                     crossAxisAlignment:
                         CrossAxisAlignment.start,
-
                     children: [
                       Text(
                         foodName,
@@ -1618,7 +1638,6 @@ class _HomePageState extends State<HomePage>
 
                       Text(
                         '$mealType · $time',
-
                         style: TextStyle(
                           color: secondaryText,
                           fontSize: 12,
@@ -1631,10 +1650,8 @@ class _HomePageState extends State<HomePage>
                         Text(
                           notes,
                           maxLines: 2,
-
                           overflow:
                               TextOverflow.ellipsis,
-
                           style: TextStyle(
                             color: secondaryText,
                             fontSize: 12,
@@ -1649,7 +1666,6 @@ class _HomePageState extends State<HomePage>
 
                 Text(
                   money(price),
-
                   style: TextStyle(
                     color: accentColor,
                     fontSize: 13,
@@ -1659,14 +1675,11 @@ class _HomePageState extends State<HomePage>
 
                 PopupMenuButton<String>(
                   enabled: !_isBusy,
-
                   icon: Icon(
                     Icons.more_vert,
                     color: secondaryText,
                   ),
-
                   padding: EdgeInsets.zero,
-
                   onSelected: (value) {
                     switch (value) {
                       case 'view':
@@ -1682,11 +1695,9 @@ class _HomePageState extends State<HomePage>
                         break;
                     }
                   },
-
                   itemBuilder: (context) => [
                     PopupMenuItem(
                       value: 'view',
-
                       child: Row(
                         children: [
                           Icon(
@@ -1704,7 +1715,6 @@ class _HomePageState extends State<HomePage>
 
                     PopupMenuItem(
                       value: 'edit',
-
                       child: Row(
                         children: [
                           Icon(
@@ -1722,7 +1732,6 @@ class _HomePageState extends State<HomePage>
 
                     PopupMenuItem(
                       value: 'delete',
-
                       child: Row(
                         children: [
                           Icon(
@@ -1773,7 +1782,6 @@ class _HomePageState extends State<HomePage>
           Text(
             'No Meals Recorded Today',
             textAlign: TextAlign.center,
-
             style: TextStyle(
               color: darkText,
               fontSize: 17,
@@ -1786,9 +1794,7 @@ class _HomePageState extends State<HomePage>
           Text(
             'Start tracking your meals and '
             'daily food spending.',
-
             textAlign: TextAlign.center,
-
             style: TextStyle(
               color: secondaryText,
               fontSize: 13,
@@ -1802,11 +1808,9 @@ class _HomePageState extends State<HomePage>
             onPressed: _isBusy
                 ? null
                 : openAddFood,
-
             icon: const Icon(
               Icons.add_circle_outline,
             ),
-
             label: const Text(
               'Add Your First Meal',
             ),
@@ -1859,180 +1863,188 @@ class _HomePageState extends State<HomePage>
       profile['dailyBudget'],
     );
 
-    final dismissedLevels =
-        getDismissedLevels(
+    final dismissedLevels = getDismissedLevels(
       profile,
       _dayStart,
     );
 
-    final date =
-        MaterialLocalizations.of(context)
-            .formatFullDate(_now);
+    final date = MaterialLocalizations.of(context)
+        .formatFullDate(_now);
 
-    return ListView(
-      padding: const EdgeInsets.all(18),
+    // ==========================================
+    // NEW: PULL-TO-REFRESH WIDGET
+    // ==========================================
 
-      children: [
-        // USER GREETING
-        Text(
-          'Hello, $name! 👋',
+    return RefreshIndicator(
+      onRefresh: refreshHome,
 
-          style: TextStyle(
-            color: darkText,
-            fontSize: 24,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
+      color: accentColor,
 
-        const SizedBox(height: 7),
+      backgroundColor: surfaceColor,
 
-        Text(
-          date,
+      displacement: 40,
 
-          style: TextStyle(
-            color: secondaryText,
-            fontSize: 13,
-          ),
-        ),
+      strokeWidth: 2.8,
 
-        const SizedBox(height: 22),
+      semanticsLabel: 'Refresh FoodDiary',
 
-        // TODAY'S SPENDING
-        buildBudgetCard(
-          total,
-          budget,
-        ),
+      child: ListView(
+        // Allow refresh even if content is shorter
+        // than the available screen height.
+        physics: const AlwaysScrollableScrollPhysics(),
 
-        const SizedBox(height: 16),
+        padding: const EdgeInsets.all(18),
 
-        // DAILY STATISTICS
-        Row(
-          children: [
-            Expanded(
-              child: buildStatCard(
-                icon: Icons.restaurant_outlined,
-                value: meals.length.toString(),
-                label: 'Meals Today',
-              ),
+        children: [
+          // USER GREETING
+          Text(
+            'Hello, $name! 👋',
+            style: TextStyle(
+              color: darkText,
+              fontSize: 24,
+              fontWeight: FontWeight.bold,
             ),
+          ),
 
-            const SizedBox(width: 12),
+          const SizedBox(height: 7),
 
-            Expanded(
-              child: buildStatCard(
-                icon: Icons.timer_outlined,
-                value: countdown,
-                label: 'Until Daily Reset',
-              ),
+          Text(
+            date,
+            style: TextStyle(
+              color: secondaryText,
+              fontSize: 13,
             ),
+          ),
+
+          const SizedBox(height: 22),
+
+          // TODAY'S SPENDING
+          buildBudgetCard(
+            total,
+            budget,
+          ),
+
+          const SizedBox(height: 16),
+
+          // DAILY STATISTICS
+          Row(
+            children: [
+              Expanded(
+                child: buildStatCard(
+                  icon: Icons.restaurant_outlined,
+                  value: meals.length.toString(),
+                  label: 'Meals Today',
+                ),
+              ),
+
+              const SizedBox(width: 12),
+
+              Expanded(
+                child: buildStatCard(
+                  icon: Icons.timer_outlined,
+                  value: countdown,
+                  label: 'Until Daily Reset',
+                ),
+              ),
+            ],
+          ),
+
+          // SMART BUDGET WARNING
+          buildWarningCard(
+            total,
+            budget,
+            dismissedLevels,
+          ),
+
+          const SizedBox(height: 16),
+
+          // REPEATED FOOD WARNING
+          RepeatedFoodWarning(
+            key: ValueKey(
+              '${user.uid}-$_dayStart',
+            ),
+            userId: user.uid,
+            dayStart: _dayStart,
+            dismissedLevels: dismissedLevels,
+            onDismiss: (key, documentIds) {
+              return dismissWarning(
+                key,
+                documentIds,
+              );
+            },
+            isBusy: _isBusy,
+          ),
+
+          if (_isDeleting || _isDismissing) ...[
+            const SizedBox(height: 12),
+
+            const LinearProgressIndicator(),
           ],
-        ),
 
-        // SMART BUDGET WARNING
-        buildWarningCard(
-          total,
-          budget,
-          dismissedLevels,
-        ),
+          const SizedBox(height: 20),
 
-        const SizedBox(height: 16),
+          // TODAY'S MEALS HEADER
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  "Today's Meals",
+                  style: TextStyle(
+                    color: darkText,
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
 
-        // REPEATED FOOD WARNING
-        RepeatedFoodWarning(
-          key: ValueKey(
-            '${user.uid}-$_dayStart',
+              TextButton.icon(
+                onPressed: _isBusy
+                    ? null
+                    : () => navigateToTab(1),
+                icon: const Icon(
+                  Icons.history_rounded,
+                  size: 19,
+                ),
+                label: const Text('History'),
+              ),
+            ],
           ),
 
-          userId: user.uid,
-          dayStart: _dayStart,
-          dismissedLevels: dismissedLevels,
+          const SizedBox(height: 10),
 
-          onDismiss: (key, documentIds) {
-            return dismissWarning(
-              key,
-              documentIds,
-            );
-          },
+          // TODAY'S FOOD RECORDS WITH EMOJIS
+          if (meals.isEmpty)
+            buildEmptyMeals()
+          else
+            for (final meal in meals)
+              buildMealCard(meal),
 
-          isBusy: _isBusy,
-        ),
+          const SizedBox(height: 16),
 
-        if (_isDeleting || _isDismissing) ...[
-          const SizedBox(height: 12),
-
-          const LinearProgressIndicator(),
-        ],
-
-        const SizedBox(height: 20),
-
-        // TODAY'S MEALS HEADER
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                "Today's Meals",
-
+          // ADD FOOD BUTTON
+          SizedBox(
+            height: 55,
+            child: ElevatedButton.icon(
+              onPressed: _isBusy
+                  ? null
+                  : openAddFood,
+              icon: const Icon(
+                Icons.add_circle_outline,
+                size: 24,
+              ),
+              label: const Text(
+                'Add Food',
                 style: TextStyle(
-                  color: darkText,
-                  fontSize: 20,
+                  fontSize: 16,
                   fontWeight: FontWeight.bold,
                 ),
               ),
             ),
-
-            TextButton.icon(
-              onPressed: _isBusy
-                  ? null
-                  : () => navigateToTab(1),
-
-              icon: const Icon(
-                Icons.history_rounded,
-                size: 19,
-              ),
-
-              label: const Text('History'),
-            ),
-          ],
-        ),
-
-        const SizedBox(height: 10),
-
-        // TODAY'S FOOD RECORDS WITH EMOJIS
-        if (meals.isEmpty)
-          buildEmptyMeals()
-        else
-          for (final meal in meals)
-            buildMealCard(meal),
-
-        const SizedBox(height: 16),
-
-        // ADD FOOD BUTTON
-        SizedBox(
-          height: 55,
-
-          child: ElevatedButton.icon(
-            onPressed: _isBusy
-                ? null
-                : openAddFood,
-
-            icon: const Icon(
-              Icons.add_circle_outline,
-              size: 24,
-            ),
-
-            label: const Text(
-              'Add Food',
-
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
           ),
-        ),
 
-        const SizedBox(height: 20),
-      ],
+          const SizedBox(height: 20),
+        ],
+      ),
     );
   }
 
@@ -2046,7 +2058,6 @@ class _HomePageState extends State<HomePage>
       return Center(
         child: TextButton(
           onPressed: goToLogin,
-
           child: const Text(
             'Please login again',
           ),
@@ -2057,13 +2068,11 @@ class _HomePageState extends State<HomePage>
     return StreamBuilder<
         DocumentSnapshot<Map<String, dynamic>>>(
       stream: _profileStream,
-
       builder: (context, profileSnapshot) {
         if (profileSnapshot.hasError) {
           return Center(
             child: Text(
               'Unable to load user profile.',
-
               style: TextStyle(
                 color: darkText,
               ),
@@ -2084,7 +2093,6 @@ class _HomePageState extends State<HomePage>
           return Center(
             child: Text(
               'User profile not found.',
-
               style: TextStyle(
                 color: darkText,
               ),
@@ -2095,15 +2103,12 @@ class _HomePageState extends State<HomePage>
         return StreamBuilder<
             QuerySnapshot<Map<String, dynamic>>>(
           key: ValueKey(_dayStart),
-
           stream: _mealsStream,
-
           builder: (context, mealsSnapshot) {
             if (mealsSnapshot.hasError) {
               return Center(
                 child: Text(
                   'Unable to load food records.',
-
                   style: TextStyle(
                     color: darkText,
                   ),
@@ -2138,7 +2143,6 @@ class _HomePageState extends State<HomePage>
 
       appBar: AppBar(
         automaticallyImplyLeading: false,
-
         title: const Row(
           children: [
             Icon(
@@ -2151,27 +2155,22 @@ class _HomePageState extends State<HomePage>
 
             Text(
               'FoodDiary',
-
               style: TextStyle(
                 fontWeight: FontWeight.bold,
               ),
             ),
           ],
         ),
-
         actions: [
           IconButton(
             tooltip: 'Logout',
-
             onPressed: _isBusy
                 ? null
                 : logout,
-
             icon: _isLoggingOut
                 ? const SizedBox(
                     width: 20,
                     height: 20,
-
                     child: CircularProgressIndicator(
                       color: Colors.white,
                       strokeWidth: 2,

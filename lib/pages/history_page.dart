@@ -25,12 +25,17 @@ class _HistoryPageState extends State<HistoryPage>
     with WidgetsBindingObserver {
   final AuthService _authService = AuthService();
 
+  static const Color primaryGreen = Color(0xFF15803D);
+
   late DateTime _today;
 
   Timer? _timer;
 
   Stream<QuerySnapshot<Map<String, dynamic>>>?
       _historyStream;
+
+  // NEW: PULL-TO-REFRESH STATE
+  bool _isRefreshing = false;
 
   // ==========================================
   // DYNAMIC THEME COLOURS
@@ -84,27 +89,212 @@ class _HistoryPageState extends State<HistoryPage>
   }
 
   // ==========================================
+  // HISTORY FIRESTORE QUERY
+  // ==========================================
+
+  Query<Map<String, dynamic>> buildHistoryQuery(
+    String userId,
+    DateTime dayStart,
+  ) {
+    return FirebaseFirestore.instance
+        .collection('users')
+        .doc(userId)
+        .collection('meals')
+        .where(
+          'dateTime',
+          isLessThan: Timestamp.fromDate(dayStart),
+        )
+        .orderBy(
+          'dateTime',
+          descending: true,
+        );
+  }
+
+  // ==========================================
   // LOAD PREVIOUS FOOD RECORDS
   // ==========================================
 
   void loadHistory() {
     final user = _authService.currentUser;
 
-    if (user == null) return;
+    if (user == null) {
+      _historyStream = null;
+      return;
+    }
 
-    _historyStream = FirebaseFirestore.instance
-        .collection('users')
-        .doc(user.uid)
-        .collection('meals')
-        .where(
-          'dateTime',
-          isLessThan: Timestamp.fromDate(_today),
-        )
-        .orderBy(
-          'dateTime',
-          descending: true,
-        )
-        .snapshots();
+    _historyStream = buildHistoryQuery(
+      user.uid,
+      _today,
+    ).snapshots();
+  }
+
+  // ==========================================
+  // DISPLAY MESSAGE
+  // ==========================================
+
+  void showMessage(
+    String message, {
+    bool isError = false,
+  }) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          backgroundColor: isError
+              ? Colors.red.shade700
+              : primaryGreen,
+
+          content: Text(
+            message,
+            style: const TextStyle(
+              color: Colors.white,
+            ),
+          ),
+
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
+  // ==========================================
+  // NEW: PULL-TO-REFRESH
+  // ==========================================
+
+  Future<void> refreshHistory({
+    bool reconnect = false,
+  }) async {
+    final user = _authService.currentUser;
+
+    if (!mounted ||
+        _isRefreshing ||
+        user == null) {
+      return;
+    }
+
+    _isRefreshing = true;
+
+    try {
+      // Ensure the current date is up to date.
+      refreshDate();
+
+      final refreshDay = _today;
+
+      // Request the latest historical records
+      // directly from the Firestore server.
+      await buildHistoryQuery(
+        user.uid,
+        refreshDay,
+      ).get(
+        const GetOptions(
+          source: Source.server,
+        ),
+      ).timeout(
+        const Duration(seconds: 15),
+      );
+
+      if (!mounted ||
+          _authService.currentUser?.uid != user.uid) {
+        return;
+      }
+
+      // Check whether the date changed during refresh.
+      refreshDate();
+
+      if (_today != refreshDay) return;
+
+      // Reconnect the listener when recovering
+      // from a previous stream error.
+      if (reconnect) {
+        setState(() {
+          loadHistory();
+        });
+      }
+
+      // Existing Firestore listeners continue
+      // updating the historical records.
+      showMessage(
+        'Food history refreshed successfully!',
+      );
+    } on TimeoutException {
+      if (!mounted) return;
+
+      showMessage(
+        'Refresh timed out. Please try again.',
+        isError: true,
+      );
+    } on FirebaseException {
+      if (!mounted) return;
+
+      showMessage(
+        'Unable to refresh food history. '
+        'Please check your internet connection.',
+        isError: true,
+      );
+    } catch (_) {
+      if (!mounted) return;
+
+      showMessage(
+        'Unable to refresh food history.',
+        isError: true,
+      );
+    } finally {
+      _isRefreshing = false;
+    }
+  }
+
+  // ==========================================
+  // NEW: REUSABLE REFRESH INDICATOR
+  // ==========================================
+
+  Widget buildRefreshableContent(
+    Widget child, {
+    bool reconnect = false,
+  }) {
+    return RefreshIndicator(
+      onRefresh: () => refreshHistory(
+        reconnect: reconnect,
+      ),
+
+      color: accentColor,
+
+      backgroundColor: surfaceColor,
+
+      displacement: 40,
+
+      strokeWidth: 2.8,
+
+      semanticsLabel: 'Refresh food history',
+
+      child: child,
+    );
+  }
+
+  // ==========================================
+  // NEW: REFRESHABLE EMPTY AND ERROR STATES
+  // ==========================================
+
+  Widget buildRefreshableState(
+    Widget child, {
+    bool reconnect = false,
+  }) {
+    return buildRefreshableContent(
+      CustomScrollView(
+        physics:
+            const AlwaysScrollableScrollPhysics(),
+
+        slivers: [
+          SliverFillRemaining(
+            hasScrollBody: false,
+
+            child: child,
+          ),
+        ],
+      ),
+
+      reconnect: reconnect,
+    );
   }
 
   // ==========================================
@@ -244,7 +434,7 @@ class _HistoryPageState extends State<HistoryPage>
   }
 
   // ==========================================
-  // NEW: FOOD EMOJI DISPLAY
+  // FOOD EMOJI DISPLAY
   // ==========================================
 
   Widget buildFoodVisual({
@@ -371,6 +561,38 @@ class _HistoryPageState extends State<HistoryPage>
                 height: 1.5,
               ),
             ),
+
+            const SizedBox(height: 20),
+
+            // NEW: PULL-TO-REFRESH INSTRUCTION
+            Row(
+              mainAxisAlignment:
+                  MainAxisAlignment.center,
+
+              children: [
+                Icon(
+                  Icons.refresh_rounded,
+                  color: accentColor,
+                  size: 18,
+                ),
+
+                const SizedBox(width: 8),
+
+                Flexible(
+                  child: Text(
+                    'Pull down to refresh',
+
+                    textAlign: TextAlign.center,
+
+                    style: TextStyle(
+                      color: accentColor,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ],
         ),
       ),
@@ -401,7 +623,7 @@ class _HistoryPageState extends State<HistoryPage>
     final notes =
         meal['notes']?.toString().trim() ?? '';
 
-    // NEW: READ SAVED EMOJI FROM FIRESTORE
+    // READ SAVED EMOJI FROM FIRESTORE
     final emoji = meal['emoji'];
 
     final timestamp = meal['dateTime'];
@@ -440,7 +662,7 @@ class _HistoryPageState extends State<HistoryPage>
             CrossAxisAlignment.center,
 
         children: [
-          // NEW: FOOD EMOJI CONTAINER
+          // FOOD EMOJI CONTAINER
           Container(
             width: 44,
             height: 44,
@@ -700,8 +922,11 @@ class _HistoryPageState extends State<HistoryPage>
     final groupedMeals =
         groupMealsByDate(meals);
 
+    // NEW: ALLOW REFRESH EVEN WHEN HISTORY IS EMPTY.
     if (groupedMeals.isEmpty) {
-      return buildEmptyHistory();
+      return buildRefreshableState(
+        buildEmptyHistory(),
+      );
     }
 
     // Sort the newest dates first.
@@ -711,68 +936,100 @@ class _HistoryPageState extends State<HistoryPage>
             (a, b) => b.compareTo(a),
           );
 
-    return ListView(
-      padding: const EdgeInsets.all(18),
+    // NEW: WRAP HISTORY LIST WITH REFRESH INDICATOR.
+    return buildRefreshableContent(
+      ListView(
+        physics:
+            const AlwaysScrollableScrollPhysics(),
 
-      children: [
-        Text(
-          'Food History',
+        padding: const EdgeInsets.all(18),
 
-          style: TextStyle(
-            color: darkText,
-            fontSize: 25,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
+        children: [
+          Text(
+            'Food History',
 
-        const SizedBox(height: 8),
-
-        Text(
-          'Review your previous meals and spending.',
-
-          style: TextStyle(
-            color: secondaryText,
-            fontSize: 13,
-          ),
-        ),
-
-        const SizedBox(height: 18),
-
-        // USER INSTRUCTION
-        Row(
-          children: [
-            Icon(
-              Icons.touch_app_outlined,
-              color: accentColor,
-              size: 18,
+            style: TextStyle(
+              color: darkText,
+              fontSize: 25,
+              fontWeight: FontWeight.bold,
             ),
+          ),
 
-            const SizedBox(width: 8),
+          const SizedBox(height: 8),
 
-            Expanded(
-              child: Text(
-                'Tap a date to view meal records.',
+          Text(
+            'Review your previous meals and spending.',
 
-                style: TextStyle(
-                  color: accentColor,
-                  fontSize: 12,
+            style: TextStyle(
+              color: secondaryText,
+              fontSize: 13,
+            ),
+          ),
+
+          const SizedBox(height: 18),
+
+          // USER INSTRUCTION
+          Row(
+            children: [
+              Icon(
+                Icons.touch_app_outlined,
+                color: accentColor,
+                size: 18,
+              ),
+
+              const SizedBox(width: 8),
+
+              Expanded(
+                child: Text(
+                  'Tap a date to view meal records.',
+
+                  style: TextStyle(
+                    color: accentColor,
+                    fontSize: 12,
+                  ),
                 ),
               ),
-            ),
-          ],
-        ),
-
-        const SizedBox(height: 18),
-
-        // EXPANDABLE DATE CARDS
-        for (final date in sortedDates)
-          buildDailyHistoryCard(
-            date,
-            groupedMeals[date]!,
+            ],
           ),
 
-        const SizedBox(height: 20),
-      ],
+          const SizedBox(height: 10),
+
+          // NEW: PULL-TO-REFRESH INSTRUCTION
+          Row(
+            children: [
+              Icon(
+                Icons.refresh_rounded,
+                color: accentColor,
+                size: 18,
+              ),
+
+              const SizedBox(width: 8),
+
+              Expanded(
+                child: Text(
+                  'Pull down to refresh food history.',
+
+                  style: TextStyle(
+                    color: accentColor,
+                    fontSize: 12,
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 18),
+
+          // EXPANDABLE DATE CARDS
+          for (final date in sortedDates)
+            buildDailyHistoryCard(
+              date,
+              groupedMeals[date]!,
+            ),
+
+          const SizedBox(height: 20),
+        ],
+      ),
     );
   }
 
@@ -801,20 +1058,57 @@ class _HistoryPageState extends State<HistoryPage>
 
       builder: (context, snapshot) {
         if (snapshot.hasError) {
-          return Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
+          // NEW: ALLOW USERS TO RETRY
+          // BY PULLING DOWN THE ERROR SCREEN.
+          return buildRefreshableState(
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
 
-              child: Text(
-                'Unable to load food history.',
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
 
-                textAlign: TextAlign.center,
+                  children: [
+                    Icon(
+                      Icons.cloud_off_outlined,
+                      color: secondaryText,
+                      size: 65,
+                    ),
 
-                style: TextStyle(
-                  color: darkText,
+                    const SizedBox(height: 20),
+
+                    Text(
+                      'Unable to load food history.',
+
+                      textAlign: TextAlign.center,
+
+                      style: TextStyle(
+                        color: darkText,
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+
+                    const SizedBox(height: 12),
+
+                    Text(
+                      'Please check your connection '
+                      'and pull down to try again.',
+
+                      textAlign: TextAlign.center,
+
+                      style: TextStyle(
+                        color: secondaryText,
+                        fontSize: 13,
+                        height: 1.5,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
+
+            reconnect: true,
           );
         }
 
